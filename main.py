@@ -12,6 +12,10 @@ from pathlib import Path
 
 APP_NAME = "OSINT Intelligence WiFi Profile Auditor"
 VERSION = "3.0.0"
+AUTHOR = "OSINT Intelligence"
+DEVELOPER = "xdrew87 (galmx)"
+OS = platform.system().lower()  # "windows" | "darwin" | "linux"
+AIRPORT = "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport"
 
 BASE_DIR = Path(__file__).resolve().parent
 EXPORT_DIR = BASE_DIR / "exports"
@@ -56,6 +60,12 @@ def banner():
         print(f"{line:^{width}}")
     print(f"{APP_NAME:^{width}}")
     print(f"{'Version ' + VERSION:^{width}}")
+    print(f"{'Developed by ' + DEVELOPER:^{width}}")
+    print("=" * width)
+    note = "Part of OSINT-Intel org | Hosted on personal GitHub (scope too small for org)"
+    os_label = {"windows": "Windows", "darwin": "macOS", "linux": "Linux"}.get(OS, OS.capitalize())
+    print(f"{note:^{width}}")
+    print(f"{'Platform detected: ' + os_label:^{width}}")
     print("=" * width)
 
 
@@ -163,7 +173,238 @@ def signal_to_int(signal):
     return int(digits) if digits else -1
 
 
+# ── shared cross-platform helper ──────────────────────────────────────────────
+
+
+def _merge_bssids(raw_networks):
+    merged = {}
+    for net in raw_networks:
+        ssid = net["ssid"]
+        if ssid not in merged:
+            merged[ssid] = {**net, "bssids": list(net["bssids"])}
+        else:
+            merged[ssid]["bssids"].extend(net["bssids"])
+    return list(merged.values())
+
+
+# ── macOS helpers ──────────────────────────────────────────────────────────────
+
+
+def _get_wifi_iface_macos():
+    output = run_cmd("networksetup -listallhardwareports")
+    lines = output.splitlines()
+    for i, line in enumerate(lines):
+        if "wi-fi" in line.lower() or "airport" in line.lower():
+            for j in range(i, min(i + 3, len(lines))):
+                if lines[j].strip().lower().startswith("device:"):
+                    return lines[j].split(":", 1)[1].strip()
+    return "en0"
+
+
+def _get_profiles_macos():
+    iface = _get_wifi_iface_macos()
+    output = run_cmd(f"networksetup -listpreferredwirelessnetworks {iface}")
+    return [
+        line.strip()
+        for line in output.splitlines()
+        if line.strip() and not line.strip().lower().startswith("preferred")
+    ]
+
+
+def _get_profile_details_macos(ssid):
+    pw = run_cmd(
+        f'security find-generic-password -D "AirPort network password" -a "{ssid}" -w 2>/dev/null'
+    ).strip()
+    return {
+        "ssid": ssid,
+        "authentication": "Unknown",
+        "cipher": "Unknown",
+        "connection_mode": "auto",
+        "password": pw if pw and "could not be found" not in pw.lower() else None,
+        "raw": "",
+    }
+
+
+def _get_available_networks_macos():
+    output = run_cmd(f"{AIRPORT} -s")
+    raw = []
+    for line in output.splitlines()[1:]:
+        if not line.strip():
+            continue
+        parts = line.split()
+        bssid_idx = next(
+            (i for i, p in enumerate(parts) if len(p) == 17 and p.count(":") == 5),
+            None,
+        )
+        if bssid_idx is None:
+            continue
+        ssid = " ".join(parts[:bssid_idx]) or "<Hidden>"
+        channel = parts[bssid_idx + 2].split(",")[0] if bssid_idx + 2 < len(parts) else "Unknown"
+        raw.append({
+            "ssid": ssid,
+            "authentication": " ".join(parts[bssid_idx + 4:]) if bssid_idx + 4 < len(parts) else "Unknown",
+            "encryption": "Unknown",
+            "bssids": [{
+                "bssid": parts[bssid_idx],
+                "signal": f"{parts[bssid_idx + 1]} dBm" if bssid_idx + 1 < len(parts) else "Unknown",
+                "radio_type": "Unknown",
+                "channel": channel,
+                "band": classify_band(channel),
+            }],
+        })
+    return _merge_bssids(raw)
+
+
+def _get_current_connection_macos():
+    iface = _get_wifi_iface_macos()
+    output = run_cmd(f"{AIRPORT} -I")
+    conn = {
+        "name": iface, "state": "Disconnected",
+        "ssid": None, "bssid": None, "signal": None,
+        "radio_type": None, "channel": None, "band": None,
+        "authentication": None, "cipher": None, "profile": None,
+        "receive_rate": None, "transmit_rate": None,
+    }
+    for line in output.splitlines():
+        key, value = parse_colon_line(line.strip())
+        if not key:
+            continue
+        k = key.strip()
+        if k == "SSID":
+            conn["ssid"] = value
+            conn["profile"] = value
+            conn["state"] = "Connected"
+        elif k == "BSSID":
+            conn["bssid"] = value
+        elif k == "agrCtlRSSI":
+            conn["signal"] = f"{value} dBm"
+        elif k == "channel":
+            ch = value.split(",")[0]
+            conn["channel"] = ch
+            conn["band"] = classify_band(ch)
+        elif k == "lastTxRate":
+            conn["transmit_rate"] = value
+        elif k == "maxRate":
+            conn["receive_rate"] = value
+    return conn
+
+
+# ── Linux helpers ──────────────────────────────────────────────────────────────
+
+
+def _parse_nmcli_table(output, fields):
+    lines = output.splitlines()
+    if len(lines) < 2:
+        return []
+    header = lines[0]
+    col_starts = {f: header.find(f) for f in fields if header.find(f) >= 0}
+    cols = sorted(col_starts.items(), key=lambda x: x[1])
+    rows = []
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        row = {}
+        for i, (col, start) in enumerate(cols):
+            end = cols[i + 1][1] if i + 1 < len(cols) else len(line)
+            row[col] = line[start:end].strip()
+        rows.append(row)
+    return rows
+
+
+def _get_profiles_linux():
+    output = run_cmd("nmcli -t -f NAME,TYPE connection show")
+    return [
+        line.split(":")[0]
+        for line in output.splitlines()
+        if "wireless" in line.lower()
+    ]
+
+
+def _get_profile_details_linux(ssid):
+    output = run_cmd(f'nmcli -s -t connection show "{ssid}"')
+    details = {
+        "ssid": ssid,
+        "authentication": "Unknown",
+        "cipher": "Unknown",
+        "connection_mode": "auto",
+        "password": None,
+        "raw": output,
+    }
+    for line in output.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        k, v = key.strip(), value.strip()
+        if k == "802-11-wireless-security.key-mgmt":
+            details["authentication"] = v
+        elif k == "802-11-wireless-security.pairwise":
+            details["cipher"] = v
+        elif k == "802-11-wireless-security.psk":
+            details["password"] = v if v and v != "--" else None
+    return details
+
+
+def _get_available_networks_linux():
+    output = run_cmd("nmcli --escape no -f SSID,BSSID,SIGNAL,CHAN,SECURITY device wifi list")
+    rows = _parse_nmcli_table(output, ["SSID", "BSSID", "SIGNAL", "CHAN", "SECURITY"])
+    raw = []
+    for row in rows:
+        ssid = row.get("SSID", "").lstrip("* ").strip() or "<Hidden>"
+        channel = row.get("CHAN", "Unknown")
+        raw.append({
+            "ssid": ssid,
+            "authentication": row.get("SECURITY", "Unknown"),
+            "encryption": "Unknown",
+            "bssids": [{
+                "bssid": row.get("BSSID", "Unknown"),
+                "signal": f"{row.get('SIGNAL', 'Unknown')}%",
+                "radio_type": "Unknown",
+                "channel": channel,
+                "band": classify_band(channel),
+            }],
+        })
+    return _merge_bssids(raw)
+
+
+def _get_current_connection_linux():
+    output = run_cmd("nmcli --escape no -f ACTIVE,SSID,BSSID,SIGNAL,CHAN,SECURITY,RATE device wifi list")
+    rows = _parse_nmcli_table(output, ["ACTIVE", "SSID", "BSSID", "SIGNAL", "CHAN", "SECURITY", "RATE"])
+    conn = {
+        "name": "Unknown", "state": "Disconnected",
+        "ssid": None, "bssid": None, "signal": None,
+        "radio_type": None, "channel": None, "band": None,
+        "authentication": None, "cipher": None, "profile": None,
+        "receive_rate": None, "transmit_rate": None,
+    }
+    for row in rows:
+        if row.get("ACTIVE", "").strip() in ("yes", "*"):
+            ssid = row.get("SSID", "").lstrip("* ").strip()
+            conn.update({
+                "state": "Connected",
+                "ssid": ssid,
+                "profile": ssid,
+                "bssid": row.get("BSSID", "").strip(),
+                "signal": f"{row.get('SIGNAL', 'Unknown')}%",
+                "authentication": row.get("SECURITY", "Unknown"),
+            })
+            ch = row.get("CHAN", "Unknown")
+            conn["channel"] = ch
+            conn["band"] = classify_band(ch)
+            rate = row.get("RATE", "Unknown")
+            conn["transmit_rate"] = rate
+            conn["receive_rate"] = rate
+            break
+    return conn
+
+
+# ── data getters (OS-dispatched) ───────────────────────────────────────────────
+
+
 def get_profiles():
+    if OS == "darwin":
+        return _get_profiles_macos()
+    if OS == "linux":
+        return _get_profiles_linux()
     output = run_cmd("netsh wlan show profiles")
     profiles = []
 
@@ -176,6 +417,10 @@ def get_profiles():
 
 
 def get_profile_details(ssid):
+    if OS == "darwin":
+        return _get_profile_details_macos(ssid)
+    if OS == "linux":
+        return _get_profile_details_linux(ssid)
     output = run_cmd(f'netsh wlan show profile name="{ssid}" key=clear')
 
     details = {
@@ -203,6 +448,10 @@ def get_profile_details(ssid):
 
 
 def get_available_networks():
+    if OS == "darwin":
+        return _get_available_networks_macos()
+    if OS == "linux":
+        return _get_available_networks_linux()
     output = run_cmd("netsh wlan show networks mode=bssid")
     networks = []
     current_network = None
@@ -268,6 +517,10 @@ def get_available_networks():
 
 
 def get_current_connection():
+    if OS == "darwin":
+        return _get_current_connection_macos()
+    if OS == "linux":
+        return _get_current_connection_linux()
     output = run_cmd("netsh wlan show interfaces")
 
     connection = {
@@ -815,13 +1068,13 @@ def copy_password():
         return
 
     try:
-        subprocess.run(
-            "clip",
-            input=details["password"],
-            text=True,
-            shell=True,
-            check=True,
-        )
+        if OS == "darwin":
+            clip_cmd = "pbcopy"
+        elif OS == "linux":
+            clip_cmd = "xclip -selection clipboard"
+        else:
+            clip_cmd = "clip"
+        subprocess.run(clip_cmd, input=details["password"], text=True, shell=True, check=True)
         print("Password copied to clipboard.")
     except Exception as error:
         logging.error(str(error))
@@ -840,7 +1093,21 @@ def connect_to_profile():
     if not ssid:
         return
 
-    success, output = run_action(f'netsh wlan connect name="{ssid}"')
+    if OS == "darwin":
+        iface = _get_wifi_iface_macos()
+        details = _get_profile_details_macos(ssid)
+        if details["password"]:
+            success, output = run_action(
+                f'networksetup -setairportnetwork {iface} "{ssid}" "{details["password"]}"'
+            )
+        else:
+            success, output = run_action(
+                f'networksetup -setairportnetwork {iface} "{ssid}"'
+            )
+    elif OS == "linux":
+        success, output = run_action(f'nmcli device wifi connect "{ssid}"')
+    else:
+        success, output = run_action(f'netsh wlan connect name="{ssid}"')
     if success:
         print(f"Connection request sent for profile: {ssid}")
     else:
@@ -852,7 +1119,19 @@ def disconnect_wifi():
         print("Disconnect cancelled.")
         return
 
-    success, output = run_action("netsh wlan disconnect")
+    if OS == "darwin":
+        success, output = run_action(f"{AIRPORT} -z")
+    elif OS == "linux":
+        iface_out = run_cmd("nmcli -t -f DEVICE,TYPE,STATE device status")
+        iface = "wlan0"
+        for line in iface_out.splitlines():
+            parts = line.split(":")
+            if len(parts) >= 3 and "wifi" in parts[1].lower() and "connected" in parts[2].lower():
+                iface = parts[0]
+                break
+        success, output = run_action(f"nmcli device disconnect {iface}")
+    else:
+        success, output = run_action("netsh wlan disconnect")
     if success:
         print("Wi-Fi disconnected.")
     else:
@@ -875,7 +1154,15 @@ def delete_profile():
         print("Delete cancelled.")
         return
 
-    success, output = run_action(f'netsh wlan delete profile name="{ssid}"')
+    if OS == "darwin":
+        iface = _get_wifi_iface_macos()
+        success, output = run_action(
+            f'networksetup -removepreferredwirelessnetwork {iface} "{ssid}"'
+        )
+    elif OS == "linux":
+        success, output = run_action(f'nmcli connection delete "{ssid}"')
+    else:
+        success, output = run_action(f'netsh wlan delete profile name="{ssid}"')
     if success:
         print(f'Profile deleted: "{ssid}"')
     else:
@@ -972,11 +1259,11 @@ def menu():
 
 
 def main():
-    if not is_windows():
-        print("This tool only works on Windows because it uses netsh.")
+    if OS not in ("windows", "darwin", "linux"):
+        print(f"Unsupported operating system: {platform.system()}")
         sys.exit(1)
 
-    logging.info("Application started")
+    logging.info(f"Application started on {OS}")
     menu()
 
 

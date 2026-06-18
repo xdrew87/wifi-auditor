@@ -2,9 +2,9 @@
 
 # OSINT Intelligence WiFi Profile Auditor
 
-**Windows Wi-Fi auditing and recon toolkit built on top of `netsh`.**
+**Cross-platform Wi-Fi auditing and recon toolkit for Windows, macOS, and Linux.**
 
-[![Platform](https://img.shields.io/badge/platform-Windows-0078D6?style=for-the-badge&logo=windows)](https://www.microsoft.com/windows)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=for-the-badge&logo=windows)](https://github.com/xdrew87/wifi-auditor)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Attribution-blue?style=for-the-badge)](./LICENSE)
 [![Status](https://img.shields.io/badge/status-active-00A86B?style=for-the-badge)](#features)
@@ -17,7 +17,9 @@
 
 ## Overview
 
-Windows already exposes useful Wi-Fi information through `netsh`, but the raw output is spread across multiple commands and is unpleasant to work with interactively. This tool wraps all of that into a single operator-friendly terminal workflow for auditing, recon, export, and local Wi-Fi administration.
+Native Wi-Fi tools on every platform are powerful but painful to use interactively. This tool wraps `netsh` (Windows), `airport` + `networksetup` (macOS), and `nmcli` (Linux) into a single operator-friendly terminal workflow for auditing, recon, export, and local Wi-Fi administration.
+
+The platform is detected automatically at startup — no configuration needed.
 
 ---
 
@@ -37,19 +39,41 @@ Windows already exposes useful Wi-Fi information through `netsh`, but the raw ou
 
 ## Requirements
 
-- Windows
 - Python `3.10+`
-- A wireless adapter supported by `netsh wlan`
+- A wireless adapter
+
+| Platform | Backend | Extra requirement |
+|---|---|---|
+| **Windows** | `netsh wlan` | None |
+| **macOS** | `airport`, `networksetup`, `security` | None (bundled with macOS) |
+| **Linux** | `nmcli` | NetworkManager (`sudo apt install network-manager`) |
 
 ---
 
 ## Quick Start
 
+**Windows**
 ```powershell
 git clone https://github.com/xdrew87/wifi-auditor.git
 cd wifi-auditor
 py main.py
 ```
+
+**macOS**
+```bash
+git clone https://github.com/xdrew87/wifi-auditor.git
+cd wifi-auditor
+python3 main.py
+```
+
+**Linux**
+```bash
+git clone https://github.com/xdrew87/wifi-auditor.git
+cd wifi-auditor
+sudo python3 main.py
+```
+
+> On Linux, `sudo` is recommended for full password retrieval and connection management. Requires `nmcli` and optionally `xclip` for clipboard support.
 
 ---
 
@@ -107,9 +131,10 @@ All output is written to the `exports/` folder.
 
 ## Notes
 
-- The parser expects English `netsh` output labels (`SSID`, `Authentication`, `Signal`, `Channel`).
-- Some actions depend on whether Windows has stored credentials for the selected profile.
-- Connect, disconnect, and delete operations affect the local machine immediately.
+- **Windows** — parser expects English `netsh` output labels. Non-English Windows locales may produce unexpected results.
+- **macOS** — password retrieval reads from the system Keychain; a prompt for your login password may appear.
+- **Linux** — requires NetworkManager (`nmcli`). Password retrieval may require `sudo`. `xclip` must be installed for clipboard support.
+- Connect, disconnect, and delete operations affect the local machine immediately on all platforms.
 
 ---
 
